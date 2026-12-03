@@ -77,6 +77,8 @@ public class OmsPortalOrderServiceImpl implements OmsPortalOrderService {
     private CancelOrderSender cancelOrderSender;
     @Autowired
     private SkuStockCache skuStockCache;
+    @Autowired
+    private PmsSkuStockMapper skuStockMapper;
 
     @Override
     public ConfirmOrderResult generateConfirmOrder(List<Long> cartIds) {
@@ -780,42 +782,73 @@ public class OmsPortalOrderServiceImpl implements OmsPortalOrderService {
                 if (!skuStockCache.tryDeduct(skuId, quantity)) {
                     Asserts.fail("库存不足，无法下单");
                 }
+                // 只要 Redis 扣了，就必须记账——无论后续数据库是否成功，
+                // 这条记录都要在，否则失败时没人负责把它还回去（会凭空少库存）
                 deductedList.add(cartPromotionItem);
                 // 第二级：数据库原子锁定，保证最终不超卖
                 if (portalOrderDao.lockSkuStock(skuId, quantity) == 0) {
                     Asserts.fail("库存不足，无法下单");
                 }
             }
-        } catch (RuntimeException e) {
-            // 本次下单在锁定阶段失败，把已经预扣的额度全部还回去
-            rollbackDeducted(deductedList);
-            throw e;
+        } finally {
+            // 无论成功还是失败都注册回调：
+            //   失败 → 事务回滚 → 回调按数据库真实值修正缓存
+            //   成功 → 后续步骤（订单落库等）若失败导致回滚，同样由回调处理
+            registerRollbackOnTransactionFailure(deductedList);
         }
-        // 锁定成功但整笔订单后续失败（如订单落库异常）时，事务回滚，这里同步归还 Redis
-        registerRollbackOnTransactionFailure(deductedList);
     }
 
     /**
-     * 注册事务回调：只有事务最终提交才保留 Redis 的预扣，回滚则归还。
-     * 否则数据库的 lock_stock 被回滚了，Redis 的扣减却留着，会导致库存越卖越少。
+     * 注册事务回调：事务最终提交才保留 Redis 的预扣，回滚则按数据库真实值修正缓存。
+     *
+     * <p>这里不用「把减掉的加回去」，而是「重新查库覆盖」，因为失败有两种性质完全不同的情况：
+     * <ul>
+     *   <li>数据库返回 0（库存不足）——说明<b>缓存本身偏高</b>，加回去只是维持错误，
+     *       下次请求还会被放行、还会被数据库拒绝，缓存彻底失去拦截作用；</li>
+     *   <li>数据库抛异常（超时/连接断开）——扣没扣成功状态不明，加回去是保守猜测。</li>
+     * </ul>
+     * 直接以数据库为准覆盖，两种情况都能得到正确结果，也顺带避免了对失败原因的判别。
+     *
+     * <p>注意必须在事务回滚<b>之后</b>查库：事务内能读到本事务尚未提交的 lock_stock 增量，
+     * 用它覆盖会把缓存改小（回滚后那部分增量会消失），反而造成少卖。
      */
     private void registerRollbackOnTransactionFailure(List<CartPromotionItem> deductedList) {
-        if (deductedList.isEmpty() || !TransactionSynchronizationManager.isSynchronizationActive()) {
+        if (deductedList.isEmpty()) {
+            return;
+        }
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            // 没有事务上下文（正常不会发生），直接修正
+            correctCacheFromDb(deductedList);
             return;
         }
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCompletion(int status) {
                 if (status != TransactionSynchronization.STATUS_COMMITTED) {
-                    rollbackDeducted(deductedList);
+                    correctCacheFromDb(deductedList);
                 }
             }
         });
     }
 
-    private void rollbackDeducted(List<CartPromotionItem> deductedList) {
+    /**
+     * 按数据库的真实可售量修正缓存（以数据库为准覆盖，不做增减）。
+     * 修正失败只记录日志，残留偏差由定时对账任务兜底。
+     */
+    private void correctCacheFromDb(List<CartPromotionItem> deductedList) {
         for (CartPromotionItem item : deductedList) {
-            skuStockCache.rollback(item.getProductSkuId(), item.getQuantity());
+            Long skuId = item.getProductSkuId();
+            try {
+                PmsSkuStock skuStock = skuStockMapper.selectByPrimaryKey(skuId);
+                if (skuStock == null) {
+                    skuStockCache.evict(skuId);
+                    continue;
+                }
+                int available = Math.max(0, skuStock.getStock() - skuStock.getLockStock());
+                skuStockCache.reset(skuId, available);
+            } catch (Exception e) {
+                log.error("库存缓存修正失败，skuId={}", skuId, e);
+            }
         }
     }
 
